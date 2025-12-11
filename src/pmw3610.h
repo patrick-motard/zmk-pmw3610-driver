@@ -118,6 +118,9 @@ enum pmw3610_attribute {
 	/** Sampling frequency time during REST3 mode [ms]. */
 	PMW3610_ATTR_REST3_SAMPLE_TIME,
 
+	/** Axis configuration: swap_xy (bit 2), invert_x (bit 1), invert_y (bit 0). */
+	PMW3610_ATTR_AXIS,
+
 };
 
 #ifdef __cplusplus

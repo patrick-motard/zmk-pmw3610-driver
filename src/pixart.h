@@ -29,6 +29,12 @@ struct pixart_data {
     bool                         ready; // whether init is finished successfully
     int                          err; // error code during async init
     int                          retries; // number of retries of the initialization sequence
+
+    // Cached value of RES_STEP register (0x85) to avoid RMW race conditions.
+    // Bits 7,6,5 = axis settings (swap_xy, inv_x, inv_y)
+    // Bits 4-0 = CPI value
+    // See PMW3610_AXIS_INVERSION_BUG.md for details.
+    uint8_t                      cached_res_step;
 };
 
 // device config data structure

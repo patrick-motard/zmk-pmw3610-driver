@@ -96,6 +96,8 @@ static int pmw3610_write(const struct device *dev, uint8_t reg, uint8_t val) {
 }
 
 static int pmw3610_set_cpi(const struct device *dev, uint32_t cpi) {
+    struct pixart_data *data = dev->data;
+
     /* Set resolution with CPI step of 200 cpi
      * 0x1: 200 cpi (minimum cpi)
      * 0x2: 400 cpi
@@ -108,31 +110,27 @@ static int pmw3610_set_cpi(const struct device *dev, uint32_t cpi) {
         return -EINVAL;
     }
 
-    uint8_t value;
-    int err = pmw3610_read_reg(dev, PMW3610_REG_RES_STEP, &value);
-    if (err) {
-        LOG_ERR("Can't read res step %d", err);
-        return err;
-    }
-    LOG_INF("Get res step register (reg value 0x%x)", value);
-
-    // Convert CPI to register value
-    // Set prefered RES_STEP
-    //   BIT 4-0: CPI
+    // Use cached value instead of reading register to avoid RMW race condition.
+    // The cache preserves axis bits (7,6,5) while we update CPI bits (4-0).
     uint8_t cpi_val = cpi / 200;
-    value = (value & 0xE0) | (cpi_val & 0x1F);
-    LOG_INF("Setting CPI to %u (reg value 0x%x)", cpi, value);
+    uint8_t axis_bits = data->cached_res_step & 0xE0;
+    uint8_t value = axis_bits | (cpi_val & 0x1F);
+    LOG_INF("=== CPI CHANGE ===");
+    LOG_INF("  cached_res_step: 0x%02x (axis=0x%02x, cpi=%d)",
+            data->cached_res_step, axis_bits, (data->cached_res_step & 0x1F) * 200);
+    LOG_INF("  new value: 0x%02x (axis=0x%02x, cpi=%d)", value, axis_bits, cpi);
 
     /* set the cpi */
     uint8_t addr[] = {0x7F, PMW3610_REG_RES_STEP, 0x7F};
-    uint8_t data[] = {0xFF, value, 0x00};
+    uint8_t burst_data[] = {0xFF, value, 0x00};
 
 	pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
 	k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
 
     /* Write data */
-    for (size_t i = 0; i < sizeof(data); i++) {
-        err = pmw3610_write_reg(dev, addr[i], data[i]);
+    int err = 0;
+    for (size_t i = 0; i < sizeof(burst_data); i++) {
+        err = pmw3610_write_reg(dev, addr[i], burst_data[i]);
         if (err) {
             LOG_ERR("Burst write failed on SPI write (data)");
             break;
@@ -145,53 +143,77 @@ static int pmw3610_set_cpi(const struct device *dev, uint32_t cpi) {
         return err;
     }
 
+    // Verify the write by reading back
+    uint8_t readback;
+    int read_err = pmw3610_read_reg(dev, PMW3610_REG_RES_STEP, &readback);
+    if (read_err) {
+        LOG_ERR("  VERIFY FAILED: could not read back register");
+    } else {
+        uint8_t rb_axis = readback & 0xE0;
+        uint8_t rb_cpi = (readback & 0x1F) * 200;
+        if (readback != value) {
+            LOG_ERR("  MISMATCH! wrote 0x%02x, read back 0x%02x", value, readback);
+            LOG_ERR("  axis bits: expected 0x%02x, got 0x%02x", axis_bits, rb_axis);
+        } else {
+            LOG_INF("  VERIFIED: 0x%02x (axis=0x%02x, cpi=%d)", readback, rb_axis, rb_cpi);
+        }
+    }
+
+    // Update cache with the value we just wrote
+    data->cached_res_step = value;
+    LOG_INF("  cache updated to 0x%02x", data->cached_res_step);
+
     return 0;
 }
 
 static int pmw3610_set_axis(const struct device *dev, bool swap_xy, bool inv_x, bool inv_y) {
-    LOG_INF("Setting axis swap_xy: %s inv_x: %s inv_y: %s", 
+    struct pixart_data *data = dev->data;
+
+    LOG_INF("=== AXIS INIT ===");
+    LOG_INF("  params: swap_xy=%s inv_x=%s inv_y=%s",
             swap_xy ? "yes" : "no", inv_x ? "yes" : "no", inv_y ? "yes" : "no");
 
-    uint8_t value;
-    int err = pmw3610_read_reg(dev, PMW3610_REG_RES_STEP, &value);
-    if (err) {
-        LOG_ERR("Can't read res step %d", err);
-        return err;
-    }
-    LOG_INF("Get res step register (reg value 0x%x)", value);
+    // Use cached value instead of reading register to avoid RMW race condition.
+    // The cache preserves CPI bits (4-0) while we update axis bits (7,6,5).
+    uint8_t cpi_bits = data->cached_res_step & 0x1F;
+    uint8_t value = cpi_bits;
+    LOG_INF("  cached_res_step: 0x%02x (preserving cpi_bits=0x%02x)", data->cached_res_step, cpi_bits);
 
-    // Convert axis to register value
-    // Set prefered RES_STEP
+    // Set axis bits in RES_STEP register
     //   BIT 7: SWAP_XY
     //   BIT 6: INV_X
     //   BIT 5: INV_Y
 #if IS_ENABLED(CONFIG_PMW3610_SWAP_XY)
     value |= (1 << 7);
+    LOG_INF("  CONFIG_PMW3610_SWAP_XY enabled (forced)");
 #else
-    if (swap_xy) { value |= (1 << 7); } else { value &= ~(1 << 7); }
+    if (swap_xy) { value |= (1 << 7); }
 #endif
 #if IS_ENABLED(CONFIG_PMW3610_INVERT_X)
     value |= (1 << 6);
+    LOG_INF("  CONFIG_PMW3610_INVERT_X enabled (forced)");
 #else
-    if (inv_x) { value |= (1 << 6); } else { value &= ~(1 << 6); }
+    if (inv_x) { value |= (1 << 6); }
 #endif
 #if IS_ENABLED(CONFIG_PMW3610_INVERT_Y)
     value |= (1 << 5);
+    LOG_INF("  CONFIG_PMW3610_INVERT_Y enabled (forced)");
 #else
-    if (inv_y) { value |= (1 << 5); } else { value &= ~(1 << 5); }
+    if (inv_y) { value |= (1 << 5); }
 #endif
-    LOG_INF("Setting RES_STEP to (reg value 0x%x)", value);
+    LOG_INF("  new value: 0x%02x (axis=0x%02x, cpi=%d)", value, value & 0xE0, cpi_bits * 200);
 
     /* set the axis control register */
     uint8_t addr[] = {0x7F, PMW3610_REG_RES_STEP, 0x7F};
-    uint8_t data[] = {0xFF, value, 0x00};
+    uint8_t burst_data[] = {0xFF, value, 0x00};
 
 	pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
 	k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
 
     /* Write data */
-    for (size_t i = 0; i < sizeof(data); i++) {
-        err = pmw3610_write_reg(dev, addr[i], data[i]);
+    int err = 0;
+    for (size_t i = 0; i < sizeof(burst_data); i++) {
+        err = pmw3610_write_reg(dev, addr[i], burst_data[i]);
         if (err) {
             LOG_ERR("Burst write failed on SPI write (data)");
             break;
@@ -203,6 +225,23 @@ static int pmw3610_set_axis(const struct device *dev, bool swap_xy, bool inv_x, 
         LOG_ERR("Failed to set axis");
         return err;
     }
+
+    // Verify the write by reading back
+    uint8_t readback;
+    int read_err = pmw3610_read_reg(dev, PMW3610_REG_RES_STEP, &readback);
+    if (read_err) {
+        LOG_ERR("  VERIFY FAILED: could not read back register");
+    } else {
+        if (readback != value) {
+            LOG_ERR("  MISMATCH! wrote 0x%02x, read back 0x%02x", value, readback);
+        } else {
+            LOG_INF("  VERIFIED: 0x%02x", readback);
+        }
+    }
+
+    // Update cache with the value we just wrote
+    data->cached_res_step = value;
+    LOG_INF("  cache updated to 0x%02x", data->cached_res_step);
 
     return 0;
 }
@@ -691,6 +730,14 @@ static int pmw3610_attr_set(const struct device *dev, enum sensor_channel chan,
 
     case PMW3610_ATTR_REST3_SAMPLE_TIME:
         err = pmw3610_set_sample_time(dev, PMW3610_REG_REST3_RATE, PMW3610_SVALUE_TO_TIME(*val));
+        break;
+
+    case PMW3610_ATTR_AXIS:
+        // val1 contains packed axis bits: bit 2 = swap_xy, bit 1 = inv_x, bit 0 = inv_y
+        err = pmw3610_set_axis(dev,
+            (val->val1 & 0x04) != 0,  // swap_xy
+            (val->val1 & 0x02) != 0,  // inv_x
+            (val->val1 & 0x01) != 0); // inv_y
         break;
 
     default:
